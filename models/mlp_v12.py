@@ -7,6 +7,7 @@ import random
 random.seed(seed_value)
 import numpy as np
 np.random.seed(seed_value)
+import pandas as pd
 import tensorflow as tf
 tf.random.set_seed(seed_value)
 from tensorflow.keras import backend as K
@@ -17,8 +18,53 @@ from tensorflow.keras.optimizers import Adam
 from sklearn.metrics import accuracy_score
 
 
+class BusinessWeightedModel(Model):
+    """Model wrapper that adds a false-negative penalty based on sample weights."""
+
+    def __init__(self, inputs, outputs, false_negative_penalty_scale=1.0):
+        super().__init__(inputs=inputs, outputs=outputs, name='business_weighted_model')
+        self.false_negative_penalty_scale = false_negative_penalty_scale
+
+    def train_step(self, data):
+        x, y, sample_weight = tf.keras.utils.unpack_x_y_sample_weight(data)
+        with tf.GradientTape() as tape:
+            y_pred = self(x, training=True)
+            base_loss = self.compiled_loss(
+                y,
+                y_pred,
+                sample_weight=sample_weight,
+                regularization_losses=self.losses,
+            )
+
+            if sample_weight is None:
+                effective_weights = tf.ones_like(y_pred)
+            else:
+                effective_weights = tf.cast(tf.reshape(sample_weight, (-1, 1)), tf.float32)
+
+            y_true = tf.cast(y, tf.float32)
+            if y_true.shape.rank == 1:
+                y_true = tf.expand_dims(y_true, axis=-1)
+            positive_mask = tf.cast(tf.equal(y_true, 1.0), tf.float32)
+            fn_penalty = tf.square(tf.maximum(0.0, 1.0 - y_pred))
+            fn_penalty *= positive_mask
+            fn_penalty *= effective_weights
+            fn_penalty = tf.reduce_mean(fn_penalty) * self.false_negative_penalty_scale
+
+            total_loss = base_loss + fn_penalty
+
+        gradients = tape.gradient(total_loss, self.trainable_variables)
+        self.optimizer.apply_gradients(zip(gradients, self.trainable_variables))
+        self.compiled_metrics.update_state(y, y_pred, sample_weight=sample_weight)
+
+        metrics = {m.name: m.result() for m in self.metrics}
+        metrics['loss'] = total_loss
+        metrics['base_loss'] = base_loss
+        metrics['fn_penalty'] = fn_penalty
+        return metrics
+
+
 class MLPv12(NBRBase):
-    def __init__(self, train_baskets, test_baskets,valid_baskets,dataset ,basket_count_min=0, min_item_count = 5, user_embed_size = 32,item_embed_size = 128,h1 = 128,h2 = 128,h3 = 128,h4 = 128,h5 = 128,history_len = 40, job_id = 1):
+    def __init__(self, train_baskets, test_baskets,valid_baskets,dataset ,basket_count_min=0, min_item_count = 5, user_embed_size = 32,item_embed_size = 128,h1 = 128,h2 = 128,h3 = 128,h4 = 128,h5 = 128,history_len = 40, job_id = 1,false_negative_penalty_scale = 1.0):
         super().__init__(train_baskets,test_baskets,valid_baskets,basket_count_min)
         self.model_name = dataset+ 'simple_mlpv12'
         self.dataset = dataset
@@ -53,6 +99,8 @@ class MLPv12(NBRBase):
         #self.hidden_size = hidden_size#128
         self.history_len = history_len#40
         self.num_layers = 3
+        self.item_business_weights = self._load_item_business_weights(dataset)
+        self.false_negative_penalty_scale = false_negative_penalty_scale
 
         self.data_path = self.model_name+'_'+str(job_id) + '_' + str(self.user_embed_size) + '_' + \
                          str(self.item_embed_size) + '_'+ str(h1) + '_'+ str(h2) + '_'+ str(h3) + '_'+ str(h4) + '_'+ str(h5) + '_' + str(self.history_len) + '_' + \
@@ -84,17 +132,71 @@ class MLPv12(NBRBase):
         x = Dense(h5, activation='relu')(x)
         output = Dense(1, activation='sigmoid')(x)
 
-        self.model = Model([input1,input2,input3,input4], output)
+        base_model = Model([input1,input2,input3,input4], output)
+        self.model = BusinessWeightedModel(
+            base_model.inputs,
+            base_model.outputs,
+            false_negative_penalty_scale=self.false_negative_penalty_scale,
+        )
+
+    def _load_item_business_weights(self, dataset_path):
+        """Load per-item business weights from a CSV file if present."""
+        weights = {}
+        product_scores_path = os.path.join(dataset_path, 'product_scores.csv')
+        if os.path.exists(product_scores_path):
+            scores_df = pd.read_csv(product_scores_path)
+            item_col = None
+            score_col = None
+            if 'item_id' in scores_df.columns:
+                item_col = 'item_id'
+            elif 'PRODUCT_ID' in scores_df.columns:
+                item_col = 'PRODUCT_ID'
+            if 'score' in scores_df.columns:
+                score_col = 'score'
+            elif 'SCORE' in scores_df.columns:
+                score_col = 'SCORE'
+            if item_col is not None and score_col is not None:
+                scores_df = scores_df[[item_col, score_col]].dropna()
+                if not scores_df.empty:
+                    max_score = scores_df[score_col].max()
+                    if max_score == 0:
+                        normalized_scores = np.zeros(len(scores_df))
+                    else:
+                        normalized_scores = scores_df[score_col] / max_score
+                    for item_id, score in zip(scores_df[item_col], normalized_scores):
+                        weights[item_id] = 1.0 + float(score)
+            else:
+                print('product_scores.csv found but required columns missing. Using uniform weights.')
+        else:
+            print('product_scores.csv not found at', product_scores_path, '. Using uniform weights.')
+        return weights
+
+    def _compute_sample_weights(self, item_indices, labels):
+        weights = np.ones(len(item_indices), dtype=np.float32)
+        positive_indices = np.where(labels == 1)[0]
+        for idx in positive_indices:
+            item_index = item_indices[idx]
+            item_id = self.id_item_mapper.get(int(item_index))
+            if item_id is None:
+                continue
+            weights[idx] = self.item_business_weights.get(item_id, 1.0)
+        return weights
 
     def create_train_data(self):
         print(self.data_path)
+        weight_file = self.model_name +'_' + str(self.history_len) + '_train_weights.npy'
         if os.path.isfile(self.model_name +'_' + str(self.history_len) + '_train_users.npy'):
             train_users = np.load(self.model_name +'_' + str(self.history_len) + '_train_users.npy')
             train_items = np.load(self.model_name +'_' + str(self.history_len) + '_train_items.npy')
             train_history = np.load(self.model_name +'_' + str(self.history_len) + '_train_history.npy')
             train_history2 = np.load(self.model_name +'_' + str(self.history_len) + '_train_history2.npy')
             train_labels = np.load(self.model_name +'_' + str(self.history_len)+ '_train_labels.npy')
-            return train_items,train_users, train_history,train_history2, train_labels
+            if os.path.isfile(weight_file):
+                train_weights = np.load(weight_file)
+            else:
+                train_weights = self._compute_sample_weights(train_items, train_labels)
+                np.save(weight_file, train_weights)
+            return train_items,train_users, train_history,train_history2, train_labels, train_weights
 
         basket_items = self.train_baskets.groupby(['basket_id'])['item_id'].apply(list).reset_index()
         basket_items_dict = dict(zip(basket_items['basket_id'],basket_items['item_id']))
@@ -174,23 +276,26 @@ class MLPv12(NBRBase):
         train_history = np.array(train_history)
         train_history2 = np.array(train_history2)
         train_labels = np.array(train_labels)
+        train_weights = self._compute_sample_weights(train_items, train_labels)
         random_indices = np.random.choice(range(len(train_items)), len(train_items),replace=False)
         train_items = train_items[random_indices]
         train_users = train_users[random_indices]
         train_history = train_history[random_indices]
         train_history2 = train_history2[random_indices]
-        train_labels = train_labels[random_indices]        
+        train_labels = train_labels[random_indices]
+        train_weights = train_weights[random_indices]
 
         np.save(self.model_name +'_' + str(self.history_len) + '_train_items.npy',train_items)
         np.save(self.model_name +'_' + str(self.history_len) + '_train_users.npy',train_users)
         np.save(self.model_name +'_' + str(self.history_len) + '_train_history.npy',train_history)
         np.save(self.model_name +'_' + str(self.history_len) + '_train_history2.npy',train_history2)
         np.save(self.model_name +'_' + str(self.history_len) + '_train_labels.npy',train_labels)
+        np.save(weight_file,train_weights)
 
-        return train_items,train_users, train_history,train_history2 ,train_labels
+        return train_items,train_users, train_history,train_history2 ,train_labels, train_weights
 
     def train(self):
-        train_items, train_users, train_history,train_history2, train_labels = self.create_train_data()
+        train_items, train_users, train_history,train_history2, train_labels, train_weights = self.create_train_data()
         print(train_history.shape)
         print(np.count_nonzero(train_labels))
         model_checkpoint_callback = tf.keras.callbacks.ModelCheckpoint(
@@ -203,7 +308,8 @@ class MLPv12(NBRBase):
                       metrics=['accuracy'])
         print(self.model.summary())
         history = self.model.fit([train_items,train_users,train_history,train_history2],train_labels, validation_split = None,
-                                 batch_size=10000, epochs=5,shuffle=True, callbacks=[model_checkpoint_callback])#, class_weight= {0:1, 1:100})
+                                 batch_size=10000, epochs=5,shuffle=True, callbacks=[model_checkpoint_callback],
+                                 sample_weight=train_weights)#, class_weight= {0:1, 1:100})
         print("Training completed")
 
     def create_test_data(self,test_data='test'):
